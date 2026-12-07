@@ -4,7 +4,7 @@
 
 Custom [HACS](https://hacs.xyz/) integration for Home Assistant that gets the video stream of an Imou VD1 (battery door view camera) **locally**, without the Imou cloud streaming API.
 
-The VD1 has no RTSP server. This integration speaks the camera's two local protocols instead (DVRIP on port 37777 and the Dahua HTTP video protocol on port 8086) and republishes the camera's raw DHAV stream over a plain HTTP endpoint that [go2rtc](https://github.com/AlexxIT/go2rtc) can turn into RTSP/WebRTC for Home Assistant, Scrypted, HomeKit and anything else.
+The VD1 has no RTSP server. This integration speaks the camera's two local protocols instead (DVRIP on port 37777 and the Dahua HTTP video protocol on port 8086), republishes the camera's raw DHAV stream over a plain HTTP endpoint, and provides a camera entity that plays through the [go2rtc](https://github.com/AlexxIT/go2rtc) Home Assistant runs itself. No go2rtc add-on and no go2rtc configuration are needed; the HTTP endpoint is still there for Scrypted, Frigate or a separate go2rtc.
 
 ## How it behaves
 
@@ -17,7 +17,7 @@ The camera is **only contacted while someone is watching**, the same way the Imo
 
 Waking a sleeping camera is the one thing that still needs the cloud: the camera's radio only listens to Imou's servers while it sleeps. The wake-up call is only made when a session starts from cold and a direct connection failed, so it amounts to a handful of API calls a day rather than a permanent cloud dependency. Without cloud credentials the integration still works whenever the camera is awake (for example when it is on mains power and configured not to sleep, or right after someone pressed its button).
 
-Entities: a **Wake** button that sends the cloud wake-up call. There is deliberately no camera entity; go2rtc provides it. There is no motion sensor either: motion events come over the control channel, which is only open while streaming.
+Entities: a **camera** and a **Wake** button that sends the cloud wake-up call. There is no motion sensor: motion events come over the control channel, which is only open while streaming.
 
 ## Installation
 
@@ -40,19 +40,25 @@ The Imou Cloud fields are optional and only used to wake a sleeping camera. They
 
 The setup test connects to the camera once (waking it if it can) and then disconnects; nothing stays connected after setup.
 
-## Using the stream
+## The camera entity
 
-The stream is served at
+The camera entity works out of the box on Home Assistant OS and Container, where Home Assistant's built-in go2rtc integration is loaded by default. Open the camera in a dashboard and Home Assistant plays it over WebRTC; snapshots come from the same place. Both wake the camera if it is asleep, and a dashboard that shows the camera's picture tile refreshes that picture every few seconds, which keeps the camera awake for as long as the dashboard is open.
+
+How it fits together: the camera's stream source is `ffmpeg:<stream endpoint>`, which Home Assistant registers with its go2rtc; go2rtc runs FFmpeg only while someone is watching, and FFmpeg fetches the DHAV stream from the endpoint below. Because of the `ffmpeg:` prefix this camera is WebRTC-only: Home Assistant's HLS fallback and the `camera.record` action, which read the stream source directly, do not work for it. If you have pointed Home Assistant at a separate go2rtc with `go2rtc: url:`, the camera plays through that one instead, and that go2rtc must be able to reach Home Assistant's local address.
+
+## The stream endpoint
+
+The raw stream is served at
 
 ```
-http://<home-assistant-host>:8123/api/imou_vd1/stream/<camera-ip>
+http://<home-assistant-ip>:8123/api/imou_vd1/stream/<camera-ip>
 ```
 
-for example `http://192.168.1.10:8123/api/imou_vd1/stream/192.168.1.51`. The config entry id works in place of the IP as well. The endpoint requires no authentication, so anyone on your network who knows the camera's IP can pull the video. The response is the camera's raw DHAV container; as long as nobody is connected to this URL, the camera is left alone.
+for example `http://192.168.1.10:8123/api/imou_vd1/stream/192.168.1.51`. The config entry id works in place of the camera IP as well. The endpoint requires no authentication, so anyone on your network who knows the camera's IP can pull the video. The response is the camera's raw DHAV container, and FFmpeg reads it directly (`ffmpeg -i <url>`); as long as nobody is connected to this URL, the camera is left alone.
 
-### go2rtc
+### A separate go2rtc, Scrypted, Frigate
 
-go2rtc cannot read DHAV itself, but FFmpeg can, so use go2rtc's `ffmpeg:` source. go2rtc only starts FFmpeg while someone is watching, which is exactly what makes the on-demand behaviour above work end to end:
+go2rtc cannot read DHAV itself, but FFmpeg can, so use the `ffmpeg:` source. go2rtc only starts FFmpeg while someone is watching, which is exactly what makes the on-demand behaviour above work end to end:
 
 ```yaml
 streams:
@@ -60,13 +66,26 @@ streams:
     - ffmpeg:http://192.168.1.10:8123/api/imou_vd1/stream/192.168.1.51#video=copy#audio=copy
 ```
 
-Then use `rtsp://<go2rtc-host>:8554/doorbell` wherever you need the camera: Home Assistant's Generic Camera integration, Scrypted, Frigate. With the go2rtc add-on, Home Assistant needs `go2rtc: url: http://<addon-hostname>:1984` in `configuration.yaml` so its WebRTC playback uses that same instance.
+Then use `rtsp://<go2rtc-host>:8554/doorbell` wherever you need the camera. Scrypted's FFmpeg camera plugin can also take the endpoint URL directly as its input.
 
 Expect the first picture to take up to about 8 seconds when the camera was asleep. Clients that connect while a session is already running are started at the next keyframe.
 
 ### HomeKit
 
 HomeKit (both Home Assistant's HomeKit Bridge and Scrypted) only accepts H.264. The VD1 can be switched from H.265 to H.264 with the Dahua config tool, or go2rtc can transcode (`#video=h264`, expensive on a Raspberry Pi). HomeKit expects cameras to answer at any time, so every live view, snapshot or recording will wake the camera; that is the trade-off of letting it sleep.
+
+The HomeKit Bridge runs its own FFmpeg on the camera's stream source, and that FFmpeg does not understand the `ffmpeg:` prefix, so give it the plain endpoint:
+
+```yaml
+homekit:
+  - filter:
+      include_entities:
+        - camera.192_168_1_51
+    entity_config:
+      camera.192_168_1_51:
+        stream_source: http://192.168.1.10:8123/api/imou_vd1/stream/192.168.1.51
+        video_codec: copy
+```
 
 ## Development
 
@@ -79,8 +98,9 @@ custom_components/imou_vd1/
 ├── config_flow.py      # UI-based configuration flow
 ├── const.py             # Constants (DOMAIN etc.)
 ├── connection.py          # Protocol library: wake-up, DVRIP, HTTP/8086 streaming, on-demand session
-├── stream.py               # HTTP view that exposes the stream for go2rtc
-├── button.py                 # Button entity to force a cloud wake-up
+├── stream.py               # HTTP view that exposes the raw DHAV stream
+├── camera.py                 # Camera entity, played through Home Assistant's go2rtc
+├── button.py                   # Button entity to force a cloud wake-up
 ├── entity.py                   # Shared device_info() helper
 ├── manifest.json                # HA integration manifest
 ├── strings.json                  # Config flow UI text (source of truth)

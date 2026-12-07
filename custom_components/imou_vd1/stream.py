@@ -10,6 +10,7 @@ from collections import deque
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.network import get_url
 
 from .connection import SESSION_START_TIMEOUT, CameraConnection, dhav_keyframe_offset
 from .const import DOMAIN
@@ -186,6 +187,21 @@ class _QueueSink:
             self._closed = True
             self._chunks.clear()
             self._queued = 0
+
+
+def stream_url(hass: HomeAssistant, camera: str) -> str:
+    """Absolute URL of the stream view for `camera` (host or entry id),
+    as a consumer on the local network reaches it: the address Home
+    Assistant itself listens on, not any reverse proxy in front of it,
+    so that both Home Assistant's own go2rtc and one running elsewhere
+    on the LAN can fetch it."""
+    api = hass.config.api
+    if api is not None:
+        base = f"{'https' if api.use_ssl else 'http'}://{api.local_ip}:{api.port}"
+    else:
+        base = get_url(hass, allow_external=False, allow_cloud=False, prefer_external=False)
+
+    return base + ImouVd1StreamView.url.format(camera=camera)
 
 
 def _find_connection(hass: HomeAssistant, camera: str) -> CameraConnection | None:

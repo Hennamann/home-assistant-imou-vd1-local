@@ -17,4 +17,4 @@ DEFAULT_CHANNEL = 0
 DEFAULT_STREAM = 0
 DEFAULT_IMOU_DATA_CENTER = "fk"
 
-PLATFORMS = ["button"]
+PLATFORMS = ["camera", "button"]
