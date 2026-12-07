@@ -4,7 +4,7 @@
 
 Custom [HACS](https://hacs.xyz/) integration for Home Assistant that gets the video stream of an Imou VD1 (battery door view camera) **locally**, without the Imou cloud streaming API.
 
-The VD1 has no RTSP server. This integration speaks the camera's two local protocols instead (DVRIP on port 37777 and the Dahua HTTP video protocol on port 8086), republishes the camera's raw DHAV stream over a plain HTTP endpoint, and provides a camera entity that plays through the [go2rtc](https://github.com/AlexxIT/go2rtc) Home Assistant runs itself. No go2rtc add-on and no go2rtc configuration are needed; the HTTP endpoint is still there for Scrypted, Frigate or a separate go2rtc.
+The VD1 has no RTSP server. This integration speaks the camera's two local protocols instead (DVRIP on port 37777 and the Dahua HTTP video protocol on port 8086), republishes the camera's raw DHAV stream over a plain HTTP endpoint, and provides a camera entity that Home Assistant plays with its built-in FFmpeg-backed stream engine. No go2rtc add-on and no go2rtc configuration are needed; the HTTP endpoint is still there for Scrypted, Frigate or a separate go2rtc.
 
 ## How it behaves
 
@@ -42,9 +42,11 @@ The setup test connects to the camera once (waking it if it can) and then discon
 
 ## The camera entity
 
-The camera entity works out of the box on Home Assistant OS and Container, where Home Assistant's built-in go2rtc integration is loaded by default. Open the camera in a dashboard and Home Assistant plays it over WebRTC; snapshots come from the same place. Both wake the camera if it is asleep, and a dashboard that shows the camera's picture tile refreshes that picture every few seconds, which keeps the camera awake for as long as the dashboard is open.
+The camera entity works out of the box with nothing else installed: no go2rtc add-on, no go2rtc configuration, no camera YAML. Open it in a dashboard and Home Assistant plays it; snapshots come from the same stream. Both wake the camera if it is asleep, and a dashboard that shows the camera's picture tile refreshes that picture every few seconds, which keeps the camera awake for as long as the dashboard is open.
 
-How it fits together: the camera's stream source is `ffmpeg:<stream endpoint>`, which Home Assistant registers with its go2rtc; go2rtc runs FFmpeg only while someone is watching, and FFmpeg fetches the DHAV stream from the endpoint below. Because of the `ffmpeg:` prefix this camera is WebRTC-only: Home Assistant's HLS fallback and the `camera.record` action, which read the stream source directly, do not work for it. If you have pointed Home Assistant at a separate go2rtc with `go2rtc: url:`, the camera plays through that one instead, and that go2rtc must be able to reach Home Assistant's local address.
+How it fits together: the camera's stream source is the plain HTTP endpoint below, and Home Assistant's built-in `stream` component plays it with FFmpeg, which demuxes the camera's DHAV container natively. This is Home Assistant's standard HLS camera path, so the live view, stills and the `camera.record` action all work.
+
+A note on go2rtc and WebRTC: the one thing that cannot read this camera's DHAV is go2rtc's own stream reader, so the integration does not route through go2rtc. Home Assistant's managed go2rtc may still advertise itself as a WebRTC provider for the camera (it does that for any HTTP source), but it cannot produce a picture here. In normal dashboard use Home Assistant plays the HLS stream and go2rtc is never invoked. If a particular card insists on WebRTC and shows nothing, switch it to the default stream, which is HLS.
 
 ## The stream endpoint
 
@@ -58,15 +60,15 @@ for example `http://192.168.1.10:8123/api/imou_vd1/stream/192.168.1.51`. The con
 
 ### A separate go2rtc, Scrypted, Frigate
 
-go2rtc cannot read DHAV itself, but FFmpeg can, so use the `ffmpeg:` source. go2rtc only starts FFmpeg while someone is watching, which is exactly what makes the on-demand behaviour above work end to end:
+Anything backed by FFmpeg can read the endpoint directly. Scrypted's FFmpeg camera plugin takes the endpoint URL as its input. A standalone go2rtc cannot read DHAV through its `http` source, but it can through FFmpeg, so give it an `ffmpeg:` source:
 
 ```yaml
 streams:
   doorbell:
-    - ffmpeg:http://192.168.1.10:8123/api/imou_vd1/stream/192.168.1.51#video=copy#audio=copy
+    - ffmpeg:http://192.168.1.10:8123/api/imou_vd1/stream/192.168.1.51#video=copy
 ```
 
-Then use `rtsp://<go2rtc-host>:8554/doorbell` wherever you need the camera. Scrypted's FFmpeg camera plugin can also take the endpoint URL directly as its input.
+Then use `rtsp://<go2rtc-host>:8554/doorbell` wherever you need the camera. Drop `#audio=copy`-style audio options unless the camera actually sends audio; on an audio-less stream they can make FFmpeg fail.
 
 Expect the first picture to take up to about 8 seconds when the camera was asleep. Clients that connect while a session is already running are started at the next keyframe.
 
@@ -74,7 +76,7 @@ Expect the first picture to take up to about 8 seconds when the camera was aslee
 
 HomeKit (both Home Assistant's HomeKit Bridge and Scrypted) only accepts H.264. The VD1 can be switched from H.265 to H.264 with the Dahua config tool, or go2rtc can transcode (`#video=h264`, expensive on a Raspberry Pi). HomeKit expects cameras to answer at any time, so every live view, snapshot or recording will wake the camera; that is the trade-off of letting it sleep.
 
-The HomeKit Bridge runs its own FFmpeg on the camera's stream source, and that FFmpeg does not understand the `ffmpeg:` prefix, so give it the plain endpoint:
+The camera's stream source is already a plain URL, so the HomeKit Bridge can use the camera entity directly; `video_codec: copy` avoids re-encoding when the camera is set to H.264:
 
 ```yaml
 homekit:
@@ -83,7 +85,6 @@ homekit:
         - camera.192_168_1_51
     entity_config:
       camera.192_168_1_51:
-        stream_source: http://192.168.1.10:8123/api/imou_vd1/stream/192.168.1.51
         video_codec: copy
 ```
 
