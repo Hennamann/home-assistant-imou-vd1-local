@@ -36,6 +36,6 @@ Connecting uses `_connect_or_wake`: bare connect, and if that fails, `wake_camer
 
 - HTTP/8086 Digest auth: `HA2` is computed with method `GET`, not `PLAY`, even though the request line says `PLAY` (confirmed against a packet capture).
 - The HTTP/8086 channel query param is 1-indexed (`channel + 1`); DVRIP is 0-indexed. Config `channel`/`stream` are DVRIP-style (0-indexed).
-- Transport framing is `0x24` + 1 reserved byte + big-endian uint32 length; `strip_transport_framing` also detects and discards `HTTP/1.1 ...` replies to the keepalive ping that land interleaved with frame data.
+- Transport framing is `0x24` + 1 reserved byte + big-endian uint32 length, body always starting with `DHAV`. `strip_transport_framing` discards interleaved `HTTP/1.1 ...` keepalive replies, and on any other unexpected byte it resyncs to the next real frame (a `0x24` with `DHAV` at +6, via `_next_frame_start`) rather than raising, logging the skipped bytes once. It never dies on a stray byte: a session-killing `RuntimeError` here drops video for every client.
 - DHAV frames: `DHAV` tag, type byte (`0xFC` video keyframe, `0xFD` P-frame, `0xF0`/`0xF1` audio), little-endian uint32 total length at offset 12. `dhav_keyframe_offset` is the shared helper for finding a keyframe.
 - go2rtc has no DHAV demuxer; the consumer is always `ffmpeg:http://...` and FFmpeg's `dhav` probe requires the first bytes to be a `DHAV` frame header.

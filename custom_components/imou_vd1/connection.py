@@ -70,6 +70,9 @@ IDLE_TIMEOUT = 15.0
 # with the "DHAV" ASCII tag.
 FRAME_MARKER = 0x24
 FRAME_HEADER_SIZE = 6
+# No real transport frame is anywhere near this large; a length past it
+# means we've lost sync and read 4 bytes of something else as a length.
+MAX_FRAME_LEN = 4 * 1024 * 1024
 
 
 # ============================================================
@@ -194,37 +197,99 @@ def make_http_request(host, port, path, cseq, authorization=None):
     return "\r\n".join(lines).encode()
 
 
+def _next_frame_start(buffer, start, end):
+    """Index of the next real frame at or after `start`, or None if the
+    buffer doesn't contain one yet. A frame is the FRAME_MARKER byte,
+    one reserved byte, a 4-byte length, then a body that always begins
+    with the b"DHAV" tag - so a genuine start is a marker byte with
+    b"DHAV" exactly FRAME_HEADER_SIZE bytes later. Keying resync on that
+    pair (not the marker alone) steps over the stray 0x24 bytes that
+    turn up inside frame payloads."""
+    search = start
+    while True:
+        tag = buffer.find(DHAV_MAGIC, search, end)
+        if tag == -1:
+            return None
+
+        candidate = tag - FRAME_HEADER_SIZE
+        if candidate >= start and buffer[candidate] == FRAME_MARKER:
+            return candidate
+
+        search = tag + 1
+
+
 def strip_transport_framing(buffer):
     """Pop every complete framed chunk off the front of buffer, joined
     into one payload with each chunk's transport header stripped. Any
-    trailing partial chunk is left in buffer for the next call. A
-    genuine 'HTTP/1.1 ...' reply to our own ping (see http_keepalive) can
-    be interleaved into the same byte stream and is detected and
-    discarded here so it never reaches the caller as bogus frame data."""
+    trailing partial chunk is left in buffer for the next call.
+
+    The byte stream isn't always clean: a 'HTTP/1.1 ...' reply to our own
+    ping (see http_keepalive) can be interleaved into it, and in practice
+    the odd unexpected byte shows up between frames too. Neither can be
+    allowed to kill the session - a live video demuxer that aborts on one
+    stray byte just drops the stream for everyone - so anything that
+    isn't a frame or a recognised HTTP reply is skipped by resyncing to
+    the next real frame, and the skip is logged so it can be diagnosed."""
     parts = []
     pos = 0
-    end_of_buffer = len(buffer)
+    end = len(buffer)
+    skipped = 0
+    first_skip = None
 
-    while end_of_buffer - pos >= FRAME_HEADER_SIZE:
-        if buffer[pos] != FRAME_MARKER:
-            if buffer[pos:pos + 5] == b"HTTP/":
-                header_end = buffer.find(b"\r\n\r\n", pos)
-                if header_end == -1:
-                    break  # header not fully buffered yet, wait for more
+    def resync(from_pos):
+        nonlocal skipped, first_skip
+        nxt = _next_frame_start(buffer, from_pos, end)
+        target = nxt if nxt is not None else max(from_pos, end - (FRAME_HEADER_SIZE + 4))
+        if first_skip is None:
+            first_skip = bytes(buffer[pos:pos + 16])
+        skipped += target - pos
+        return target, nxt is not None
 
-                pos = header_end + 4
+    while end - pos >= FRAME_HEADER_SIZE:
+        if buffer[pos] == FRAME_MARKER:
+            frame_len = int.from_bytes(buffer[pos + 2:pos + 6], "big")
+
+            if not (DHAV_HEADER_SIZE <= frame_len <= MAX_FRAME_LEN):
+                pos, found = resync(pos + 1)
+                if not found:
+                    break
                 continue
 
-            raise RuntimeError(f"Unexpected frame marker: {buffer[pos]:#x}")
+            body = pos + FRAME_HEADER_SIZE
+            if end - body < 4:
+                break  # header's here but not yet the bytes that confirm it
 
-        frame_len = int.from_bytes(buffer[pos + 2:pos + 6], "big")
-        total = FRAME_HEADER_SIZE + frame_len
+            if buffer[body:body + 4] != DHAV_MAGIC:
+                pos, found = resync(pos + 1)
+                if not found:
+                    break
+                continue
 
-        if end_of_buffer - pos < total:
+            total = FRAME_HEADER_SIZE + frame_len
+            if end - pos < total:
+                break  # whole frame not buffered yet
+
+            parts.append(buffer[body:pos + total])
+            pos += total
+            continue
+
+        if buffer[pos:pos + 5] == b"HTTP/":
+            header_end = buffer.find(b"\r\n\r\n", pos)
+            if header_end == -1:
+                break  # header not fully buffered yet, wait for more
+            pos = header_end + 4
+            continue
+
+        pos, found = resync(pos + 1)
+        if not found:
             break
 
-        parts.append(buffer[pos + FRAME_HEADER_SIZE:pos + total])
-        pos += total
+    if skipped:
+        _LOGGER.warning(
+            "Resynced past %d unexpected byte(s) in the video stream (started with %s)",
+            skipped,
+            first_skip.hex(" ") if first_skip else "?",
+        )
 
     del buffer[:pos]
 
