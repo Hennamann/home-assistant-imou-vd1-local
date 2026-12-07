@@ -1,21 +1,18 @@
 """VD1 camera protocol implementation - HA-agnostic, stdlib-only.
 
-Adapted from the standalone cli.py in the repo root: wakes the camera via
-the Imou Cloud OpenAPI, keeps a DVRIP/37777 control connection alive
-(eventManager.attach + A1 keepalive) so the camera doesn't fall back
-asleep, and opens an HTTP/8086 realmonitor.xav video connection (HTTP
-Digest auth, PLAY) whose DHAV-framed bytes get fanned out to any number
-of consumers via Broadcaster.
+Adapted from the standalone cli.py in the repo root. Speaks the camera's
+two local channels: DVRIP/37777 (login + A1 keepalive, which is what
+keeps the camera awake) and HTTP/8086 realmonitor.xav (HTTP Digest auth,
+PLAY) whose DHAV-framed bytes get fanned out to any number of consumers
+via Broadcaster. A sleeping camera that doesn't answer is woken through
+the Imou Cloud OpenAPI, if credentials were given.
 
-Unlike cli.py (which runs its supervisors until the process is killed),
-CameraConnection.close() must stop both supervisor threads within a
-bounded time, since Home Assistant reloads/unloads config entries during
-normal operation. That's the one real behavioral difference from cli.py:
-every retry/backoff sleep is a stop_event.wait() instead of a bare
-time.sleep(), and each supervisor publishes its currently-live socket
-back onto the CameraConnection so close() can close it out from under a
-thread blocked in recv() - is_set() alone can't interrupt a blocking
-read, only closing the socket can.
+Unlike cli.py, which holds both channels open for as long as the process
+runs, this module streams on demand: nothing is connected while nobody
+is watching, so the camera is free to fall asleep. The first client to
+attach starts a session that brings both channels up; the session is
+torn down a short while after the last client leaves. See
+CameraConnection.acquire()/release().
 
 This module imports nothing from `homeassistant`, so it can be run and
 smoke-tested standalone exactly like cli.py.
@@ -26,7 +23,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import itertools
 import json
 import logging
 import re
@@ -55,11 +51,19 @@ HTTP_KEEPALIVE_INTERVAL = 30.0
 # back asleep after a period of silence (observed after ~35s).
 DVRIP_KEEPALIVE_INTERVAL = 5.0
 
-# Retry pacing for the channel supervisors (see *_supervisor below): how
-# long to wait between reconnect attempts, and how long to wait after a
-# cloud wake-up before the device answers on its sockets again.
-RETRY_DELAY = 2.0
+# How long to wait after a cloud wake-up before the device answers on
+# its sockets again.
 WAKE_SETTLE_DELAY = 2.0
+
+# Session pacing (see CameraConnection): how long a client may wait for
+# video to start flowing - a cold start is wake-up + settle + two logins
+# + the first frame - and how long a session outlives its last client
+# before being torn down. The grace period exists because consumers
+# routinely reconnect within seconds (a snapshot followed by a live
+# view, go2rtc restarting FFmpeg), and each cold start costs a cloud
+# wake-up call and several seconds of black screen.
+SESSION_START_TIMEOUT = 30.0
+IDLE_TIMEOUT = 15.0
 
 # Per-chunk framing on the HTTP/8086 "Private" transport: 0x24 sync byte,
 # 1 reserved byte, then a big-endian uint32 body length; the body starts
@@ -382,17 +386,16 @@ def http_keepalive(sock, host, port, ping_path, stop_event):
             break
 
 
-def stream_to_stdout(sock, buffer, out, streaming_event):
+def stream_to_stdout(sock, buffer, out, streaming_event=None):
     """Keeps reading and demuxing frames until the connection dies,
-    regardless of streaming_event - only writes them to out while
-    streaming_event is set. The toggle mutes/unmutes output; it never
-    stops draining the socket, so the video session (and the camera's
-    video subsystem) stays warm the whole time, independent of whether
-    anyone is actually consuming the output right now."""
+    writing them to out. With a streaming_event, frames are only written
+    while it is set (the socket keeps being drained either way, which is
+    what cli.py relies on to keep its always-open session warm); without
+    one, every frame is written."""
     try:
         while True:
             payload = strip_transport_framing(buffer)
-            if payload and streaming_event.is_set():
+            if payload and (streaming_event is None or streaming_event.is_set()):
                 out.write(payload)
                 out.flush()
 
@@ -534,135 +537,23 @@ def listen_events(sock, session, stop_event, on_event=None):
 
 
 # ============================================================
-# CHANNEL SUPERVISORS
-#
-# Each channel's socket is shared by a writer (keepalive) and a reader
-# thread (listen_events / stream_to_stdout), so a failure of either one
-# means the whole channel - both threads and the socket - has to be torn
-# down and reopened together; restarting only the failed half would
-# leave the other half stuck on a dead or since-replaced socket. Each
-# supervisor loops until stop_event is set: connect (bare attempt,
-# wake-and-retry once on failure), start the keepalive thread, run the
-# reader (blocking), then on any failure stop the keepalive and
-# reconnect.
-# ============================================================
-
-def connect_dvrip_or_wake(conn, stop_event):
-    try:
-        return open_dvrip_connection(conn.host, conn.dvrip_port, conn.username, conn.password)
-    except Exception:
-        wake_camera(conn.imou_app_id, conn.imou_app_secret, conn.imou_device_id, conn.imou_data_center)
-        stop_event.wait(WAKE_SETTLE_DELAY)
-        return open_dvrip_connection(conn.host, conn.dvrip_port, conn.username, conn.password)
-
-
-def connect_http_or_wake(conn, stop_event):
-    try:
-        return open_http_connection(
-            conn.host, conn.http_port, conn.username, conn.password, conn.channel, conn.stream
-        )
-    except Exception:
-        wake_camera(conn.imou_app_id, conn.imou_app_secret, conn.imou_device_id, conn.imou_data_center)
-        stop_event.wait(WAKE_SETTLE_DELAY)
-        return open_http_connection(
-            conn.host, conn.http_port, conn.username, conn.password, conn.channel, conn.stream
-        )
-
-
-def dvrip_supervisor(conn, stop_event):
-    while not stop_event.is_set():
-        try:
-            sock, session = connect_dvrip_or_wake(conn, stop_event)
-        except Exception:
-            if stop_event.wait(RETRY_DELAY):
-                break
-            continue
-
-        with conn._sock_lock:
-            conn._dvrip_sock = sock
-
-        keepalive_stop = threading.Event()
-        threading.Thread(
-            target=dvrip_keepalive,
-            args=(sock, keepalive_stop),
-            daemon=True,
-        ).start()
-
-        try:
-            listen_events(sock, session, stop_event, on_event=conn._dispatch_event)
-        except Exception:
-            pass
-
-        keepalive_stop.set()
-        sock.close()
-        with conn._sock_lock:
-            if conn._dvrip_sock is sock:
-                conn._dvrip_sock = None
-
-        if stop_event.wait(RETRY_DELAY):
-            break
-
-
-def http_supervisor(conn, stop_event):
-    """Keeps the HTTP/8086 video channel connected until stop_event is
-    set: connect (bare attempt, wake-and-retry once on failure), start
-    the keepalive thread, then yield (sock, buffer) for the caller to
-    read from. Resumes once the caller's `for` loop advances - after
-    it's done with, or given up on, that connection - tearing down the
-    keepalive and reconnecting before yielding the next one."""
-    while not stop_event.is_set():
-        try:
-            sock, buffer, ping_path = connect_http_or_wake(conn, stop_event)
-        except Exception:
-            if stop_event.wait(RETRY_DELAY):
-                break
-            continue
-
-        with conn._sock_lock:
-            conn._http_sock = sock
-
-        keepalive_stop = threading.Event()
-        threading.Thread(
-            target=http_keepalive,
-            args=(sock, conn.host, conn.http_port, ping_path, keepalive_stop),
-            daemon=True,
-        ).start()
-
-        yield sock, buffer
-
-        keepalive_stop.set()
-        with conn._sock_lock:
-            if conn._http_sock is sock:
-                conn._http_sock = None
-
-        if stop_event.wait(RETRY_DELAY):
-            break
-
-
-# ============================================================
 # HTTP VIDEO FAN-OUT
 # ============================================================
 
 class Broadcaster:
     """A write()/flush() sink - drops straight into stream_to_stdout's
     `out` parameter in place of a single file - that fans each write
-    out to every currently connected client instead.
-
-    Also owns `streaming`, a threading.Event that's set while at least
-    one client is connected and cleared the moment the last one
-    disconnects - stream_to_stdout uses it to only write frames while
-    someone's actually listening, so a client connecting/disconnecting
-    is what starts/stops streaming."""
+    out to every currently connected client instead. A client whose
+    write() raises is dropped; that's how a client that has gone away
+    unregisters itself."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._clients = []
-        self.streaming = threading.Event()
 
     def add_client(self, wfile):
         with self._lock:
             self._clients.append(wfile)
-            self.streaming.set()
         _LOGGER.info("Broadcaster: client connected")
 
     def remove_client(self, wfile):
@@ -670,9 +561,23 @@ class Broadcaster:
             if wfile in self._clients:
                 self._clients.remove(wfile)
                 _LOGGER.info("Broadcaster: client disconnected")
-            if not self._clients:
-                self.streaming.clear()
-                _LOGGER.info("Broadcaster: streaming cleared")
+
+    def drop_all(self):
+        """Detach every client and tell those that support it (abort())
+        to finish. Used when the camera session behind them has ended:
+        they would never see another frame, so they're better off
+        reconnecting, which starts a fresh session."""
+        with self._lock:
+            clients, self._clients = self._clients, []
+
+        for wfile in clients:
+            abort = getattr(wfile, "abort", None)
+            if abort is None:
+                continue
+            try:
+                abort()
+            except Exception:
+                pass
 
     def write(self, data):
         with self._lock:
@@ -695,17 +600,172 @@ class Broadcaster:
                 self.remove_client(wfile)
 
 
-def video_worker(conn, broadcaster, stop_event):
-    """Keeps the HTTP video channel connected and drained forever
-    (reconnecting via http_supervisor if it drops) regardless of whether
-    anyone's connected - only whether frames get written out depends on
-    broadcaster.streaming, which Broadcaster itself sets/clears as
-    clients come and go."""
-    for sock, buffer in http_supervisor(conn, stop_event):
+# ============================================================
+# ON-DEMAND SESSION
+#
+# A _Session is one period of the camera being awake and streaming. It
+# brings up the DVRIP control channel first (its A1 keepalive is what
+# keeps the camera from going back to sleep), then the HTTP/8086 video
+# channel, and pumps DHAV frames into the Broadcaster until stopped or
+# until either channel dies. Each channel's socket is shared by a
+# writer (keepalive) and a reader thread, so a failure of either side
+# ends the whole session rather than restarting one half: the clients
+# are dropped and reconnect, which starts a fresh session (and a fresh
+# wake-up, if the camera has meanwhile gone to sleep).
+# ============================================================
+
+def _connect_or_wake(conn, open_connection, stop_event):
+    """Bare connect first; if that fails, cloud wake-up (a no-op without
+    cloud credentials), settle, and one retry. The retry's exception is
+    the caller's to report: without credentials it fails the same way
+    the bare attempt did, which is the right message to surface."""
+    try:
+        return open_connection()
+    except Exception:
+        if stop_event.is_set():
+            raise
+        _LOGGER.debug("imou_vd1: %s not answering, trying cloud wake-up", conn.host)
+        wake_camera(conn.imou_app_id, conn.imou_app_secret, conn.imou_device_id, conn.imou_data_center)
+        stop_event.wait(WAKE_SETTLE_DELAY)
+        return open_connection()
+
+
+def _shutdown_and_close(sock):
+    """Closing a socket from another thread does not reliably unblock a
+    recv() that's in progress on it; shutdown() does, so do both."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+class _Session:
+    """One streaming session. start() runs it on its own thread,
+    wait_ready() blocks a client until video is flowing (or raises with
+    the reason it isn't), stop() tears it down. `done` is set once every
+    socket is closed; `error` holds whatever ended the session early."""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._stop = threading.Event()
+        self.ready = threading.Event()
+        self.done = threading.Event()
+        self.error = None
+        self._sock_lock = threading.Lock()
+        self._sockets = []
+        self._thread = threading.Thread(
+            target=self._run,
+            daemon=True,
+            name=f"imou_vd1-session-{conn.host}",
+        )
+
+    def start(self):
+        self._thread.start()
+
+    def wait_ready(self, timeout):
+        if not self.ready.wait(timeout):
+            raise TimeoutError(
+                f"camera {self._conn.host} did not start streaming within {timeout:.0f}s"
+            )
+        # ready is also set when the session fails before producing
+        # video, so that waiters never hang; error says which it was.
+        if self.error is not None:
+            raise self.error
+
+    def stop(self):
+        self._stop.set()
+        self._close_sockets()
+
+    def _track(self, sock):
+        with self._sock_lock:
+            self._sockets.append(sock)
+
+    def _close_sockets(self):
+        with self._sock_lock:
+            sockets, self._sockets = self._sockets, []
+        for sock in sockets:
+            _shutdown_and_close(sock)
+
+    def _drain_dvrip(self, sock, session):
+        """Reader side of the control channel. The camera pushes event
+        notifications here (logged at debug level by listen_events); the
+        only reason to read them is to keep the socket drained. If the
+        channel dies the camera is about to sleep, so end the session."""
         try:
-            stream_to_stdout(sock, buffer, broadcaster, broadcaster.streaming)
-        except Exception:
-            pass
+            listen_events(sock, session, self._stop)
+        except Exception as err:
+            if not self._stop.is_set():
+                self.error = ConnectionError(f"control connection lost: {err}")
+        finally:
+            self.stop()
+
+    def _run(self):
+        conn = self._conn
+        keepalive_stops = []
+        try:
+            dvrip_sock, dvrip_session = _connect_or_wake(
+                conn,
+                lambda: open_dvrip_connection(conn.host, conn.dvrip_port, conn.username, conn.password),
+                self._stop,
+            )
+            self._track(dvrip_sock)
+
+            dvrip_keepalive_stop = threading.Event()
+            keepalive_stops.append(dvrip_keepalive_stop)
+            threading.Thread(
+                target=dvrip_keepalive, args=(dvrip_sock, dvrip_keepalive_stop), daemon=True
+            ).start()
+            threading.Thread(
+                target=self._drain_dvrip, args=(dvrip_sock, dvrip_session), daemon=True
+            ).start()
+
+            http_sock, buffer, ping_path = _connect_or_wake(
+                conn,
+                lambda: open_http_connection(
+                    conn.host, conn.http_port, conn.username, conn.password, conn.channel, conn.stream
+                ),
+                self._stop,
+            )
+            self._track(http_sock)
+
+            http_keepalive_stop = threading.Event()
+            keepalive_stops.append(http_keepalive_stop)
+            threading.Thread(
+                target=http_keepalive,
+                args=(http_sock, conn.host, conn.http_port, ping_path, http_keepalive_stop),
+                daemon=True,
+            ).start()
+
+            _LOGGER.info("imou_vd1: %s streaming", conn.host)
+            self.ready.set()
+
+            stream_to_stdout(http_sock, buffer, conn.broadcaster)
+
+            if not self._stop.is_set() and self.error is None:
+                self.error = ConnectionError("video connection closed by camera")
+        except Exception as err:
+            if not self._stop.is_set() and self.error is None:
+                self.error = err
+        finally:
+            for stop in keepalive_stops:
+                stop.set()
+            self.stop()
+
+            if self.error is not None:
+                if self.ready.is_set():
+                    _LOGGER.warning("imou_vd1: %s stream session ended: %s", conn.host, self.error)
+                else:
+                    _LOGGER.warning("imou_vd1: %s could not start streaming: %s", conn.host, self.error)
+            else:
+                _LOGGER.info("imou_vd1: %s stream session closed", conn.host)
+
+            self.ready.set()
+            self.done.set()
+            conn._session_ended(self)
 
 
 # ============================================================
@@ -713,12 +773,12 @@ def video_worker(conn, broadcaster, stop_event):
 # ============================================================
 
 class CameraConnection:
-    """Owns one VD1 camera's DVRIP control channel and HTTP/8086 video
-    channel, each run by its own supervisor on a daemon thread, plus a
-    Broadcaster fanning the video out to any number of consumers and a
-    subscriber registry fanning DVRIP events out to any number of
-    callbacks. connect()/close() bound the lifetime of both supervisor
-    threads; wake() is a one-shot best-effort cloud wake-up."""
+    """Owns one VD1 camera's on-demand streaming. Clients call acquire()
+    to register and get video flowing, and release() when they're done;
+    the first acquire starts a _Session, and the session is torn down
+    IDLE_TIMEOUT after the last release. Frames arrive through
+    `broadcaster`, which clients attach to with add_client(). wake() is
+    a one-shot best-effort cloud wake-up, independent of any session."""
 
     def __init__(
         self,
@@ -734,6 +794,7 @@ class CameraConnection:
         imou_app_secret=None,
         imou_device_id=None,
         imou_data_center="fk",
+        idle_timeout=IDLE_TIMEOUT,
     ):
         self.host = host
         self.username = username
@@ -746,87 +807,99 @@ class CameraConnection:
         self.imou_app_secret = imou_app_secret
         self.imou_device_id = imou_device_id
         self.imou_data_center = imou_data_center
+        self.idle_timeout = idle_timeout
 
         self.broadcaster = Broadcaster()
 
-        self._stop_event = threading.Event()
-        self._threads: list[threading.Thread] = []
-
-        self._sock_lock = threading.Lock()
-        self._dvrip_sock = None
-        self._http_sock = None
-
-        self._subscribers_lock = threading.Lock()
-        self._event_subscribers: dict[int, tuple] = {}
-        self._next_token = itertools.count(1)
+        self._lock = threading.Lock()
+        self._clients = 0
+        self._session = None
+        self._idle_timer = None
+        self._closed = False
 
     def wake(self):
         wake_camera(self.imou_app_id, self.imou_app_secret, self.imou_device_id, self.imou_data_center)
 
-    def connect(self):
-        self._stop_event.clear()
+    @property
+    def streaming(self):
+        """True while a session is up and producing video."""
+        session = self._session
+        return session is not None and session.ready.is_set() and session.error is None
 
-        dvrip_thread = threading.Thread(
-            target=dvrip_supervisor,
-            args=(self, self._stop_event),
-            daemon=True,
-            name=f"imou_vd1-dvrip-{self.host}",
-        )
-        video_thread = threading.Thread(
-            target=video_worker,
-            args=(self, self.broadcaster, self._stop_event),
-            daemon=True,
-            name=f"imou_vd1-video-{self.host}",
-        )
+    def acquire(self, timeout=SESSION_START_TIMEOUT):
+        """Register one client and block until video is flowing. Raises
+        if it isn't within timeout, or if the session fails to start; the
+        client is already unregistered again by then."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("camera connection is closed")
 
-        dvrip_thread.start()
-        video_thread.start()
+            self._cancel_idle_timer_locked()
+            self._clients += 1
 
-        self._threads = [dvrip_thread, video_thread]
+            session = self._session
+            if session is None or session.done.is_set():
+                _LOGGER.info("imou_vd1: %s starting stream session", self.host)
+                session = self._session = _Session(self)
+                session.start()
+
+        try:
+            session.wait_ready(timeout)
+        except Exception:
+            self.release()
+            raise
+
+    def release(self):
+        """Unregister one client. The session outlives the last client
+        by idle_timeout, so a quick reconnect doesn't cost a cold start."""
+        with self._lock:
+            if self._clients == 0:
+                return
+
+            self._clients -= 1
+            if self._clients == 0 and self._session is not None:
+                self._idle_timer = threading.Timer(self.idle_timeout, self._idle_teardown)
+                self._idle_timer.daemon = True
+                self._idle_timer.start()
 
     def close(self, timeout=5.0):
-        self._stop_event.set()
+        """Stop streaming for good (config entry unload)."""
+        with self._lock:
+            self._closed = True
+            self._cancel_idle_timer_locked()
+            session, self._session = self._session, None
 
-        with self._sock_lock:
-            sockets = [self._dvrip_sock, self._http_sock]
+        if session is not None:
+            session.stop()
+            if not session.done.wait(timeout):
+                _LOGGER.warning("imou_vd1: %s session did not stop within %.1fs", self.host, timeout)
 
-        for sock in sockets:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+        self.broadcaster.drop_all()
 
-        for thread in self._threads:
-            thread.join(timeout=timeout)
-            if thread.is_alive():
-                _LOGGER.warning("imou_vd1: %s did not stop within %.1fs", thread.name, timeout)
+    def _cancel_idle_timer_locked(self):
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
 
-        self._threads = []
+    def _idle_teardown(self):
+        with self._lock:
+            self._idle_timer = None
+            if self._clients or self._session is None:
+                return
+            session, self._session = self._session, None
 
-    def open_stream(self):
-        """Returns the Broadcaster - callers attach with add_client()/
-        remove_client(), same as any other write()/flush() sink."""
-        return self.broadcaster
+        _LOGGER.info("imou_vd1: %s idle for %.0fs, closing stream session", self.host, self.idle_timeout)
+        session.stop()
 
-    def _dispatch_event(self, body):
-        with self._subscribers_lock:
-            subscribers = list(self._event_subscribers.values())
+    def _session_ended(self, session):
+        """Called from the session's own thread once it has torn down."""
+        with self._lock:
+            if self._session is session:
+                self._session = None
 
-        for callback, codes in subscribers:
-            if codes is not None and not any(code.encode() in body for code in codes):
-                continue
-            try:
-                callback(body)
-            except Exception:
-                _LOGGER.exception("imou_vd1: event subscriber raised")
-
-    def subscribe_events(self, callback, codes=None):
-        token = next(self._next_token)
-        with self._subscribers_lock:
-            self._event_subscribers[token] = (callback, codes)
-        return token
-
-    def unsubscribe_events(self, token):
-        with self._subscribers_lock:
-            self._event_subscribers.pop(token, None)
+        # A session that died on its own leaves its clients waiting for
+        # frames that will never come; drop them so they reconnect. A
+        # session stopped deliberately had no clients (idle) or is being
+        # unloaded (close() drops them itself).
+        if session.error is not None:
+            self.broadcaster.drop_all()

@@ -28,11 +28,6 @@
       "wake": {
         "name": "Wake"
       }
-    },
-    "binary_sensor": {
-      "motion": {
-        "name": "Motion"
-      }
     }
   }
 }
